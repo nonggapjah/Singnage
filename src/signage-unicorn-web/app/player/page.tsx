@@ -21,6 +21,7 @@ import { getCapabilities } from '@/lib/api-capabilities';
 import pkg from '../../package.json';
 
 import { systemApi } from '@/features/system/api/system-api';
+import { jingleKindOf } from '@/lib/idle-jingle';
 
 // The device schedule is addressed by this pseudo playlist id (same convention as the Electron client).
 const SCHEDULE_PLAYLIST_ID = 'SCHEDULE';
@@ -114,6 +115,8 @@ export default function PlayerPage() {
     const [showAdmin, setShowAdmin] = useState(false);
     const [volume, setVolume] = useState(50);
     const [safetyJingleUrl, setSafetyJingleUrl] = useState<string>('');
+    // BUG-JINGLE-02: a video jingle is rendered by a <video>, never by the <img> (that painted alt text on black).
+    const [safetyJingleKind, setSafetyJingleKind] = useState<'image' | 'video'>('image');
     const [debugMsg, setDebugMsg] = useState('');
     const [isLoadingContent, setIsLoadingContent] = useState(false);
     const [lastHeartbeat, setLastHeartbeat] = useState<Date | null>(null);
@@ -201,6 +204,9 @@ export default function PlayerPage() {
         try {
             const res = await apiFetch(`/media/${id}`, deviceInit());
             if (res.success && res.data && res.data.blobUrl) {
+                const kind = jingleKindOf(res.data.fileName, res.data.blobUrl);
+                if (kind !== 'image' && kind !== 'video') return; // audio/unknown cannot be shown as the idle picture
+                setSafetyJingleKind(kind);
                 setSafetyJingleUrl(pageMediaUrl(res.data.blobUrl));
             }
         } catch (e) {
@@ -298,63 +304,96 @@ export default function PlayerPage() {
             const savedPlaylistName = localStorage.getItem('signage_playlist_name');
             const savedPlaylistItems = localStorage.getItem('signage_playlist_items');
 
-            // Sync Safety Jingle
+            // Sync Safety Jingle (BUG-JINGLE-02): ask for what this player can show (image or video); an image is
+            // cached as base64, a video is streamed by URL (a 1080p clip does not fit localStorage); an explicit
+            // empty answer from the server (removed / held back / not showable) drops the cached jingle.
             const syncJingle = async () => {
                 const savedJingleId = localStorage.getItem('signage_safety_jingle_id');
                 const savedJingleData = localStorage.getItem('signage_safety_jingle_data');
+                const savedJingleUrl = localStorage.getItem('signage_safety_jingle_url');
+                const savedKind: 'image' | 'video' = localStorage.getItem('signage_safety_jingle_kind') === 'video' ? 'video' : 'image';
+                const clearJingle = () => {
+                    for (const k of ['signage_safety_jingle_id', 'signage_safety_jingle_data', 'signage_safety_jingle_url', 'signage_safety_jingle_kind']) localStorage.removeItem(k);
+                    setSafetyJingleUrl('');
+                    setSafetyJingleKind('image');
+                };
+                const show = (kind: 'image' | 'video', url: string) => { setSafetyJingleKind(kind); setSafetyJingleUrl(url); };
 
-                // 1. Load from Cache immediately if available
-                if (savedJingleData) {
-                    setSafetyJingleUrl(savedJingleData);
-                } else if (savedJingleId && savedJingleId.startsWith('http')) {
-                    setSafetyJingleUrl(savedJingleId);
-                }
+                // 1. Load from cache immediately if available
+                if (savedKind === 'video' && savedJingleUrl) show('video', savedJingleUrl);
+                else if (savedJingleData && savedJingleData.startsWith('data:image')) show('image', savedJingleData);
+                else if (savedJingleUrl) show('image', savedJingleUrl);
+                else if (savedJingleData) clearJingle(); // a video an older build cached as base64: an <img> cannot render it
 
-                // 2. Check for Updates from Server (Only if online)
+                // 2. Check for updates from the server (only if online)
                 if (typeof navigator !== 'undefined' && !navigator.onLine) {
                     console.log("Device is offline. Skipping jingle sync update.");
                     return;
                 }
 
                 try {
-                    const res = await systemApi.getSetting('safety_jingle_id', deviceInit());
-                    const serverJingleId = res.data;
+                    const res = await systemApi.getIdleJingle(deviceInit());
+                    if (!res.success) return; // no verdict (5xx, proxy page): keep what we have
+                    const serverJingleId = res.data ? String(res.data) : '';
+                    if (!serverJingleId) {
+                        if (savedJingleId || savedJingleData || savedJingleUrl) { console.log('Jingle withdrawn by the server; idle screen stays plain'); clearJingle(); }
+                        return;
+                    }
+                    const haveIt = serverJingleId === savedJingleId && (savedKind === 'video' ? !!savedJingleUrl : !!(savedJingleData || savedJingleUrl));
+                    if (haveIt) return;
+                    console.log("Global Jingle Update Detected:", serverJingleId);
 
-                    if (res.success && serverJingleId) {
-                        // If ID changed or we don't have data yet
-                        if (serverJingleId !== savedJingleId || !savedJingleData) {
-                            console.log("Global Jingle Update Detected:", serverJingleId);
-                            localStorage.setItem('signage_safety_jingle_id', serverJingleId);
-
-                            // Fetch Metadata to get URL
-                            try {
-                                const mediaRes = await apiFetch(`/media/${serverJingleId}`, deviceInit());
-                                if (mediaRes.success && mediaRes.data?.blobUrl) {
-                                    const url = pageMediaUrl(mediaRes.data.blobUrl);
-
-                                    // Download and Cache as Base64 (Wrapped in safety block for offline robustness)
-                                    try {
-                                        const response = await fetch(url);
-                                        const blob = await response.blob();
-                                        const reader = new FileReader();
-                                        reader.onloadend = () => {
-                                            const base64data = reader.result as string;
-                                            localStorage.setItem('signage_safety_jingle_data', base64data);
-                                            setSafetyJingleUrl(base64data);
-                                            console.log("Jingle cached locally (" + Math.round(base64data.length / 1024) + "KB)");
-                                        };
-                                        reader.readAsDataURL(blob);
-                                    } catch (fetchErr) {
-                                        console.warn("Failed to fetch jingle blob (Network error)", fetchErr);
-                                    }
-                                }
-                            } catch (err) {
-                                console.error("Failed to get jingle metadata", err);
+                    const mediaRes = await apiFetch(`/media/${encodeURIComponent(serverJingleId)}`, deviceInit());
+                    if (!mediaRes.success || !mediaRes.data?.blobUrl) return;
+                    const url = pageMediaUrl(mediaRes.data.blobUrl);
+                    const kind = jingleKindOf(mediaRes.data.fileName, mediaRes.data.blobUrl);
+                    if (kind !== 'image' && kind !== 'video') { console.warn('Jingle is not an image or a video; ignored', mediaRes.data.fileName); return; }
+                    const remember = (k: 'image' | 'video') => {
+                        localStorage.setItem('signage_safety_jingle_id', serverJingleId);
+                        localStorage.setItem('signage_safety_jingle_kind', k);
+                        localStorage.setItem('signage_safety_jingle_url', url);
+                    };
+                    if (kind === 'video') {
+                        remember('video');
+                        localStorage.removeItem('signage_safety_jingle_data');
+                        show('video', url);
+                        return;
+                    }
+                    // Image: download and cache as base64 so an offline start still has it; fall back to the URL.
+                    try {
+                        const response = await fetch(url);
+                        const blob = await response.blob();
+                        const reader = new FileReader();
+                        reader.onload = () => {
+                            // onload only: loadend also fires after an error, and would commit "null" as the cache.
+                            if (reader.error || typeof reader.result !== 'string' || !reader.result.startsWith('data:image')) {
+                                console.warn('Jingle could not be read as an image; streaming it instead');
+                                localStorage.removeItem('signage_safety_jingle_data');
+                                show('image', url);
+                                return;
                             }
-                        }
+                            const base64data = reader.result;
+                            try { localStorage.setItem('signage_safety_jingle_data', base64data); }
+                            catch (quota) { console.warn('Jingle too large to cache; streaming it instead', quota); localStorage.removeItem('signage_safety_jingle_data'); }
+                            remember('image');
+                            show('image', base64data);
+                            console.log("Jingle cached locally (" + Math.round(base64data.length / 1024) + "KB)");
+                        };
+                        reader.onerror = () => {
+                            console.warn('Jingle could not be read; streaming it instead');
+                            localStorage.removeItem('signage_safety_jingle_data');
+                            show('image', url);
+                        };
+                        reader.readAsDataURL(blob);
+                    } catch (fetchErr) {
+                        // Not remembered: the next start retries the download (the previous image's bytes are
+                        // dropped so they can never be shown under the new id); for now stream it by URL.
+                        console.warn("Failed to fetch jingle blob (Network error)", fetchErr);
+                        localStorage.removeItem('signage_safety_jingle_data');
+                        show('image', url);
                     }
                 } catch (e) {
-                    // Offline or Server Error - Keep using cached version if any
+                    // Offline or server error: keep using the cached version, if any
                     console.warn("Failed to sync global settings (offline?)", e);
                 }
             };
@@ -538,7 +577,8 @@ export default function PlayerPage() {
     const wipeLocalContent = async () => {
         const keep: Record<string, string | null> = {};
         for (const k of ['signage_device_id', 'signage_device_key', 'signage_device_token', 'signage_device_name',
-            'signage_device_branch', 'signage_device_location', 'signage_safety_jingle_id', 'signage_safety_jingle_data']) {
+            'signage_device_branch', 'signage_device_location', 'signage_safety_jingle_id', 'signage_safety_jingle_data',
+            'signage_safety_jingle_url', 'signage_safety_jingle_kind']) {
             keep[k] = localStorage.getItem(k);
         }
         localStorage.clear();
@@ -1306,13 +1346,24 @@ export default function PlayerPage() {
             {/* 1. Playback Layer */}
             <div className="absolute inset-0 flex items-center justify-center bg-black">
                 {/* Safety Jingle Layer - Show when IDLE or LOADING if available */}
-                {safetyJingleUrl && (!currentItem || isLoadingContent) && (
+                {safetyJingleUrl && (!currentItem || isLoadingContent) && (safetyJingleKind === 'video' ? (
+                    <video
+                        src={safetyJingleUrl}
+                        className="absolute inset-0 w-full h-full object-cover z-20 animate-in fade-in duration-1000"
+                        muted
+                        loop
+                        autoPlay
+                        playsInline
+                        onError={() => { console.warn('Idle jingle video failed to load; hiding it'); setSafetyJingleUrl(''); }}
+                    />
+                ) : (
                     <img
                         src={safetyJingleUrl}
                         className="absolute inset-0 w-full h-full object-cover z-20 animate-in fade-in duration-1000"
-                        alt="Safety Jingle"
+                        alt=""
+                        onError={() => { console.warn('Idle jingle image failed to load; hiding it'); setSafetyJingleUrl(''); }}
                     />
-                )}
+                ))}
 
                 {currentItem && currentItem.media && !isLoadingContent ? (
                     (() => {

@@ -15,7 +15,7 @@ const { classifyClaimResponse, claimRetryDelay, raceRetryDelay, CLAIM_RETRY_MAX_
 const { classifyBatchResponse } = require('../src/lib/playback-batch');
 const { createRotatingLogger, logFileName, shouldRotate, selectFilesToPrune } = require('../src/lib/logger');
 const { createMismatchParking, isHashMismatchError, nextRefreshDecision } = require('../src/lib/mismatch-park');
-const { jingleKindFor, idleLayerPlan } = require('../src/lib/idle-jingle');
+const { jingleKindFor, idleLayerPlan, jingleSyncPlan, SETTING_PATH } = require('../src/lib/idle-jingle');
 
 // ---------------------------------------------------------------- hash-mismatch parking (2.8.9, 27-11-2026)
 test('a file is parked after three hash mismatches and forgotten after a success', () => {
@@ -327,4 +327,18 @@ test('idle jingle: only shown while idle, never on the audio build, and the vide
     assert.deepEqual(idleLayerPlan('unsupported', true, false), { show: 'image', playVideo: false }); // bundled picture
     assert.deepEqual(idleLayerPlan('video', false, false), { show: 'none', playVideo: false });
     assert.deepEqual(idleLayerPlan('video', true, true), { show: 'none', playVideo: false });
+});
+
+// BUG-JINGLE-02: the server may withhold the jingle; only an explicit empty answer drops the cached one.
+test('idle jingle sync: download on a new id, keep when unchanged, clear only on an explicit empty answer, nothing on a failed call', () => {
+    assert.equal(SETTING_PATH, '/api/v1/system/settings/safety_jingle_id?accept=image,video');
+    assert.equal(jingleSyncPlan(true, '14', null, null), 'download');
+    assert.equal(jingleSyncPlan(true, '14', '14', null), 'download');          // id known but the file is not cached
+    assert.equal(jingleSyncPlan(true, '14', '14', 'jingle_14_x.mp4'), 'keep');
+    assert.equal(jingleSyncPlan(true, '15', '14', 'jingle_14_x.mp4'), 'download');
+    assert.equal(jingleSyncPlan(true, '', '14', 'jingle_14_x.mp4'), 'clear');   // withdrawn: quarantined / removed / not showable
+    assert.equal(jingleSyncPlan(true, null, null, null), 'none');               // nothing configured, nothing cached
+    assert.equal(jingleSyncPlan(true, '', null, null, 'data:video/mp4;base64,AAAA'), 'clear'); // legacy base64 cache alone is still a jingle to drop
+    assert.equal(jingleSyncPlan(false, '', '14', 'jingle_14_x.mp4'), 'none');   // offline or 5xx: keep the cache
+    assert.equal(jingleSyncPlan(false, '15', '14', 'jingle_14_x.mp4'), 'none');
 });

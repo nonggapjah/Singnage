@@ -44,6 +44,10 @@ namespace SignageUnicorn.Api.Controllers
             public bool PlaylistRollout { get; init; } = true;
             // Media integrity (2.8.15): files are checked against their stored hash; bad ones are held back; /system/media-integrity.
             public bool MediaIntegrity { get; init; } = true;
+            // Idle jingle (2.8.16, BUG-JINGLE-02): GET /system/settings/safety_jingle_id honours ?accept=image,video and
+            // withholds a jingle the caller cannot show (legacy callers: images only); POST validates the selection;
+            // GET /system/settings/safety-jingle/status reports it for the console.
+            public bool IdleJingle { get; init; } = true;
         }
 
         // Media integrity (2.8.15): what the checker found, and the admin actions.

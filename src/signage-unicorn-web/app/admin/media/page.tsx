@@ -11,6 +11,7 @@ import { MediaReplaceModal } from '@/features/media/components/MediaReplaceModal
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
 import { Modal } from '@/components/ui/Modal';
 import { systemApi } from '@/features/system/api/system-api';
+import { jingleKindOf, jingleSelectionNotice, describeJingleStatus, type JingleStatus } from '@/lib/idle-jingle';
 
 type ViewMode = 'thumbnail' | 'list' | 'detail';
 
@@ -20,6 +21,8 @@ export default function MediaLibraryPage() {
     const [viewMode, setViewMode] = useState<ViewMode>('thumbnail');
     const [gridCols] = useState(4);
     const [safetyJingleId, setSafetyJingleId] = useState<string | null>(null);
+    // BUG-JINGLE-02: what the jingle is and how many online screens cannot show a video (API 2.8.16+; null = unknown).
+    const [jingleStatus, setJingleStatus] = useState<JingleStatus | null>(null);
     const [filters, setFilters] = useState({
         searchTerm: '',
         supplierCode: '',
@@ -136,11 +139,22 @@ export default function MediaLibraryPage() {
     }, [filters.searchTerm, filters.supplierCode, filters.remark1, filters.remark2, filters.mediaType, filters.status]);
 
     const loadSystemConfig = async () => {
+        // The configured id comes from the status endpoint (API 2.8.16+): the plain setting GET is the
+        // device path and answers "" for a video to a caller that does not say it can show one.
         try {
-            const res = await systemApi.getSetting('safety_jingle_id');
-            if (res.success && res.data) {
-                setSafetyJingleId(res.data);
+            const st = await systemApi.idleJingleStatus();
+            if (st.success && st.data) {
+                setJingleStatus(st.data);
+                setSafetyJingleId(st.data.mediaId ? String(st.data.mediaId) : null);
+                return;
             }
+        } catch (e) {
+            console.warn('Idle jingle status unavailable (older API?)', e);
+        }
+        setJingleStatus(null); // older API: the notice falls back to the generic wording
+        try {
+            const res = await systemApi.getIdleJingle();
+            setSafetyJingleId(res.success && res.data ? String(res.data) : null);
         } catch (e) {
             console.error('Failed to load system config', e);
         }
@@ -1133,33 +1147,52 @@ export default function MediaLibraryPage() {
                         {/* Special Actions */}
                         <div className="border-t border-border pt-6">
                             <h4 className="text-xs font-black text-muted-foreground uppercase tracking-widest mb-4">System configuration</h4>
-                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-yellow-500/5 p-4 rounded-xl border border-yellow-500/20">
-                                <div>
-                                    <div className="text-yellow-700 dark:text-yellow-400 font-bold uppercase text-xs tracking-wider">Safety jingle / fallback</div>
+                            {(() => {
+                                // BUG-JINGLE-02: say what every screen will show before the admin confirms; refuse what no screen can show.
+                                const kind = jingleKindOf(editingMedia.fileName, editingMedia.blobUrl); // the stored file decides, not the editable display name
+                                const notice = jingleSelectionNotice(kind, jingleStatus ? jingleStatus.legacyScreensOnline : null);
+                                const current = describeJingleStatus(jingleStatus);
+                                const isActive = safetyJingleId === editingMedia.mediaId;
+                                const toneClass = (tone: string) => tone === 'block' ? 'text-red-700 dark:text-red-400'
+                                    : tone === 'warn' ? 'text-amber-700 dark:text-amber-400'
+                                    : tone === 'ok' ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground';
+                                return (
+                            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 bg-yellow-500/5 p-4 rounded-xl border border-yellow-500/20">
+                                <div className="min-w-0">
+                                    <div className="text-yellow-700 dark:text-yellow-400 font-bold uppercase text-xs tracking-wider">Idle picture (safety jingle)</div>
                                     <div className="text-xs text-muted-foreground mt-1">
-                                        Use this media as the default safety jingle / fallback image for all devices.
-                                        {safetyJingleId === editingMedia.mediaId && <span className="ml-2 bg-green-500 text-black px-2 py-0.5 rounded font-black">Currently active</span>}
+                                        Shown full-screen by every screen that has nothing to play. Images work on every screen; a video needs client {jingleStatus?.firstVideoCapableClient ?? '2.8.9'} or newer.
+                                        {isActive && <span className="ml-2 bg-green-500 text-black px-2 py-0.5 rounded font-black">Currently active</span>}
+                                    </div>
+                                    {jingleStatus && <div className={`text-xs mt-2 ${toneClass(current.tone)}`}>{current.text}</div>}
+                                    <div className={`text-xs mt-2 font-semibold ${toneClass(notice.tone)}`} role={notice.tone === 'block' ? 'alert' : undefined}>
+                                        This file: {notice.text}
                                     </div>
                                 </div>
                                 <button
                                     type="button"
                                     onClick={async () => {
-                                        if (confirm('Set this as the global safety jingle? All devices will update on next sync.')) {
-                                            const res = await systemApi.setSetting('safety_jingle_id', editingMedia.mediaId);
-                                            if (res.success) {
-                                                setSafetyJingleId(editingMedia.mediaId);
-                                                alert('Safety jingle updated.');
-                                            } else {
-                                                alert('Failed to update setting.');
-                                            }
+                                        const name = editingMedia.displayName || editingMedia.fileName;
+                                        const extra = notice.tone === 'warn' ? '\n\n' + notice.text : '';
+                                        if (!confirm(`Use "${name}" as the idle picture on every screen? Screens pick it up on their next start.${extra}`)) return;
+                                        const res = await systemApi.setSetting('safety_jingle_id', editingMedia.mediaId);
+                                        if (res.success) {
+                                            setSafetyJingleId(editingMedia.mediaId);
+                                            void loadSystemConfig();
+                                            alert('Idle picture updated.');
+                                        } else {
+                                            alert(res.message || 'Failed to update the idle picture.');
                                         }
                                     }}
-                                    disabled={safetyJingleId === editingMedia.mediaId}
-                                    className={`px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-widest transition-colors shrink-0 ${safetyJingleId === editingMedia.mediaId ? 'bg-green-500/20 text-green-700 dark:text-green-400 cursor-default' : 'bg-yellow-500/20 text-yellow-700 dark:text-yellow-400 hover:bg-yellow-500 hover:text-white'}`}
+                                    disabled={isActive || !notice.allowed}
+                                    aria-disabled={isActive || !notice.allowed}
+                                    className={`h-9 px-4 rounded-lg text-xs font-bold uppercase tracking-widest transition-colors shrink-0 ${isActive ? 'bg-green-500/20 text-green-700 dark:text-green-400 cursor-default' : !notice.allowed ? 'bg-muted/30 text-muted-foreground cursor-not-allowed' : 'bg-yellow-500/20 text-yellow-700 dark:text-yellow-400 hover:bg-yellow-500 hover:text-white'}`}
                                 >
-                                    {safetyJingleId === editingMedia.mediaId ? 'Active jingle' : 'Set as jingle'}
+                                    {isActive ? 'Active idle picture' : 'Set as idle picture'}
                                 </button>
                             </div>
+                                );
+                            })()}
                         </div>
                     </>
                 )}

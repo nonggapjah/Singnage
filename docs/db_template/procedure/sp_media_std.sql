@@ -391,10 +391,14 @@ ResultSection:
     BEGIN
         IF @p_action IN ('CREATE','UPDATE','GET_BY_ID', 'REPLACE_FILE', 'RENAME_FILE', 'REPLACE_USAGE')
         BEGIN
+            -- BUG-JINGLE-02 (API 2.8.16): expose Active here too. GET_BY_ID returns soft-deleted rows, and without
+            -- this column MediaFile.Active kept its default 'Y', so a deleted media looked active to callers that
+            -- only have the single-row read (the idle-jingle rules).
             SELECT TOP 1 media_id,media_uuid,file_name,display_name,blob_url,duration_sec,ratio,file_size_kb
 				,supplier_code,remark1,remark2,storage_provider,file_hash
 				,created_at as UploadedAt,created_by as UploadedBy,updated_at,updated_by,is_deleted,deleted_at,deleted_by
 				,row_version,end_date
+				, CASE WHEN is_deleted = 1 THEN 'N' ELSE 'Y' END AS Active
 			FROM sn_media_files
             WHERE media_id = @p_media_id OR media_uuid = @p_media_uuid;
         END

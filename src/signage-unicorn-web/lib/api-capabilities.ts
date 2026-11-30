@@ -23,6 +23,8 @@ export interface ApiCapabilities {
     playlistRollout: boolean;
     /** GET/POST /system/media-integrity exist and bad media is held back from the screens (API 2.8.15). */
     mediaIntegrity: boolean;
+    /** GET /system/settings/safety_jingle_id honours ?accept=image,video and /system/settings/safety-jingle/status exists (API 2.8.16). */
+    idleJingle: boolean;
     /** True when the probe found no capabilities endpoint (API < 2.8) and these are the defaults. */
     legacy: boolean;
 }
@@ -37,6 +39,7 @@ export const LEGACY_CAPABILITIES: Readonly<ApiCapabilities> = Object.freeze({
     playbackBatchV2: false,
     playlistRollout: false,
     mediaIntegrity: false,
+    idleJingle: false,
     legacy: true,
 });
 
@@ -71,6 +74,7 @@ export function parseCapabilities(data: unknown): ApiCapabilities | null {
         playbackBatchV2: flag('playbackBatchV2'),
         playlistRollout: flag('playlistRollout'),
         mediaIntegrity: flag('mediaIntegrity'),
+        idleJingle: flag('idleJingle'),
         legacy: false,
     };
 }

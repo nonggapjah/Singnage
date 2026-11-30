@@ -14,7 +14,7 @@ const { classifyBatchResponse } = SignageLib.playbackBatch;
 const { checkUpdateUrl } = SignageLib.updateUrl;
 const { classifyClaimResponse, claimRetryDelay, raceRetryDelay } = SignageLib.claim;
 const { createMismatchParking, isHashMismatchError, nextRefreshDecision } = SignageLib.mismatchPark;
-const { jingleKindFor, idleLayerPlan } = SignageLib.idleJingle;
+const { SETTING_PATH: JINGLE_SETTING_PATH, jingleKindFor, idleLayerPlan, jingleSyncPlan } = SignageLib.idleJingle;
 // 2.8.9: a file whose bytes never match the hash the server sent is parked for an hour after three
 // failures instead of being fetched again every heartbeat (27-11-2026 incident, 336 screens x 42 MB).
 const mismatchParking = createMismatchParking();
@@ -435,13 +435,24 @@ async function restoreCachedJingle() {
 async function syncJingle() {
     if (!config.serverIp) return;
     try {
-        const res = await fetchWithTimeout(serverUrl('/api/v1/system/settings/safety_jingle_id'), { headers: deviceHeaders() }, TIMEOUTS.settings);
+        // BUG-JINGLE-02: `accept=image,video` tells API 2.8.16+ what this build can show; it answers "" for a
+        // jingle that is missing, held back, or not showable here, and only such an explicit answer clears
+        // the cached copy. A failed call (offline, 5xx) keeps whatever is cached.
+        const res = await fetchWithTimeout(serverUrl(JINGLE_SETTING_PATH), { headers: deviceHeaders() }, TIMEOUTS.settings);
         const data = await readJsonSafe(res);
-        const serverJingleId = data && data.data ? String(data.data) : '';
+        const answered = !!(res && res.ok && data && data.success === true);
+        const serverJingleId = answered && data.data != null ? String(data.data) : '';
         const savedJingleId = localStorage.getItem('safety_jingle_id');
         const savedCache = localStorage.getItem('safety_jingle_cache');
+        const plan = jingleSyncPlan(answered, serverJingleId, savedJingleId, savedCache, localStorage.getItem('safety_jingle_data'));
 
-        if (serverJingleId && (serverJingleId !== savedJingleId || !savedCache)) {
+        if (plan === 'clear') {
+            addLog('Global jingle withdrawn by the server (removed, held back, or not showable here); using the bundled picture', 'warn');
+            for (const k of ['safety_jingle_cache', 'safety_jingle_id', 'safety_jingle_name', 'safety_jingle_data']) localStorage.removeItem(k);
+            setJingleSource(null, 'unsupported');
+            return;
+        }
+        if (plan === 'download') {
             addLog(`Global Jingle Update: ${serverJingleId}`);
             const mediaRes = await fetchWithTimeout(serverUrl(`/api/v1/media/${encodeURIComponent(serverJingleId)}`), { headers: deviceHeaders() }, TIMEOUTS.settings);
             const mediaData = await readJsonSafe(mediaRes);
